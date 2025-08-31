@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ system_name }}</title>
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; margin: 20px; background-color: #f0f2f5; color: #333; }
+        .container { max-width: 1200px; margin: auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 0 10px rgba(0,0,0,0.1); }
+        h1 { color: #0056b3; }
+        
+        .main-layout { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 20px; margin-top: 20px; }
+        .card { flex: 1; min-width: 300px; padding: 15px; border: 1px solid #ddd; border-radius: 8px; background-color: #f8f9fa; }
+        .card h2 { font-size: 1.2em; border-bottom: 2px solid #007bff; padding-bottom: 10px; margin-top: 0; }
+        
+        button { background-color: #007bff; color: white; border: none; padding: 10px 15px; border-radius: 5px; cursor: pointer; font-size: 16px; margin: 5px; }
+        button:hover { background-color: #0056b3; }
+        .predict-btn { background-color: #28a745; width: 100%; margin-top: 10px; }
+        .predict-btn:hover { background-color: #218838; }
+
+        input[type="number"], input[type="time"] { width: 95%; padding: 10px; margin-bottom: 10px; font-size: 16px; border: 1px solid #ccc; border-radius: 4px; }
+
+        #judgment { font-size: 1.8em; font-weight: bold; padding: 10px; border-radius: 8px; margin-top: 10px; color: white; }
+        .go { background-color: #28a745; }
+        .caution { background-color: #ffc107; color: #333 !important; }
+        .no-go { background-color: #dc3545; }
+        
+        #current-time { font-size: 1.5em; margin-bottom: 10px; }
+        #countdown { font-size: 2.5em; font-weight: bold; color: black; }
+        
+        #map-instruction { font-weight: bold; color: #d9534f; }
+        #map { height: 500px; margin-top: 20px; border-radius: 8px; border: 1px solid #ddd; cursor: crosshair; }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <h1>{{ system_name }}</h1>
+        
+        <div class="main-layout">
+            <div class="card">
+                <h2>天候 & 予測</h2>
+                <button id="get-weather-btn">周辺の天候を取得</button>
+                <div id="judgment">---</div>
+                <p>📍 場所: <span id="city">---</span></p>
+                <p>☀️ 天気: <span id="description">---</span></p>
+                <p>🌡️ 気温: <span id="temp">---</span> ℃</p>
+                <p>💨 風速: <span id="wind">---</span> m/s</p>
+                
+                <input type="number" id="altitude-input" placeholder="パラシュート展開高度 (m)" value="100">
+                <input type="number" id="descent-rate-input" placeholder="平均降下速度 (m/s)" value="4">
+                <button id="predict-btn" class="predict-btn">着地地点を予測</button>
+            </div>
+
+            <div class="card">
+                <h2>タイマー</h2>
+                <div id="current-time">00:00:00</div>
+                <div id="countdown">00:00:00</div>
+                <input type="time" id="launch-time-input">
+                <button id="start-timer-btn">カウントダウン設定</button>
+            </div>
+
+            <div class="card">
+                <h2>フライトログ</h2>
+                <button id="log-launch-btn">ログを記録</button>
+                <ul id="log-list" style="list-style-type: none; padding: 0; text-align: left; font-size: 0.9em;">
+                    <li style="background: #e9ecef; padding: 8px; border-radius: 4px; margin-bottom: 5px;">システム準備完了</li>
+                </ul>
+            </div>
+        </div>
+        
+        <p id="map-instruction" style="display: none;">地図上をクリックして「発射地点」を正確に設定してください。</p>
+        <div id="map"></div>
+    </div>
+
+    <script>
+        // --- グローバル変数 ---
+        let currentWeatherData = null;
+        let launchPosition = null; // ★修正: ユーザーが設定する発射地点
+        let countdownInterval = null;
+        let map = null;
+        let predictionLayer = null;
+        let launchMarker = null;
+
+        // --- 要素取得 ---
+        const getWeatherBtn = document.getElementById('get-weather-btn');
+        const predictBtn = document.getElementById('predict-btn');
+        const startTimerBtn = document.getElementById('start-timer-btn');
+        const logLaunchBtn = document.getElementById('log-launch-btn');
+        const judgmentDiv = document.getElementById('judgment');
+        const currentTimeDiv = document.getElementById('current-time');
+        const countdownDiv = document.getElementById('countdown');
+        const mapInstruction = document.getElementById('map-instruction');
+
+        // --- イベントリスナー ---
+        getWeatherBtn.addEventListener('click', () => {
+            judgmentDiv.textContent = "現在地周辺を検索中...";
+            navigator.geolocation.getCurrentPosition(successCallback, errorCallback);
+        });
+        
+        predictBtn.addEventListener('click', () => {
+            if (!currentWeatherData) {
+                alert('先に「周辺の天候を取得」ボタンを押してください。');
+                return;
+            }
+            // ★修正: ユーザー設定の発射地点が選択されているかチェック
+            if (!launchPosition) {
+                alert('地図をクリックして発射地点を設定してください。');
+                return;
+            }
+            calculateAndDrawPrediction();
+        });
+
+        // ★修正: カウントダウンのイベントリスナーを修正
+        startTimerBtn.addEventListener('click', () => {
+            const launchTimeInput = document.getElementById('launch-time-input');
+            const timeValue = launchTimeInput.value;
+            if (!timeValue) {
+                alert('有効な時刻を設定してください。');
+                return;
+            }
+
+            const [hours, minutes] = timeValue.split(':');
+            const launchTime = new Date();
+            launchTime.setHours(hours, minutes, 0, 0);
+
+            if(countdownInterval) clearInterval(countdownInterval);
+
+            countdownInterval = setInterval(() => {
+                const now = new Date();
+                currentTimeDiv.textContent = now.toLocaleTimeString('ja-JP');
+                const diff = launchTime - now;
+
+                if (diff <= 0) {
+                    countdownDiv.textContent = "LAUNCH!";
+                } else {
+                    const h = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+                    const m = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+                    const s = Math.floor((diff % (1000 * 60)) / 1000);
+                    countdownDiv.textContent = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+                }
+            }, 1000);
+        });
+
+        // --- 関数定義 ---
+        function successCallback(position) {
+            const { latitude, longitude } = position.coords;
+            mapInstruction.style.display = 'block';
+
+            if (!map) {
+                map = L.map('map').setView([latitude, longitude], 15);
+                L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                }).addTo(map);
+                predictionLayer = L.layerGroup().addTo(map);
+                
+                // ★新機能: 地図クリックで発射地点を設定
+                map.on('click', function(e) {
+                    launchPosition = e.latlng; // クリック地点の座標を保存
+                    if (launchMarker) {
+                        launchMarker.setLatLng(launchPosition);
+                    } else {
+                        launchMarker = L.marker(launchPosition).addTo(map);
+                    }
+                    launchMarker.bindPopup('<b>発射地点</b>').openPopup();
+                    mapInstruction.textContent = '発射地点を設定しました。予測を開始できます。';
+                    mapInstruction.style.color = '#5cb85c';
+                });
+
+            } else {
+                map.setView([latitude, longitude], 15);
+            }
+            
+            fetch(`/weather?lat=${latitude}&lon=${longitude}`)
+                .then(response => response.json())
+                .then(data => {
+                    currentWeatherData = data;
+                    displayWeather(data);
+                    updateJudgment(data);
+                });
+        }
+
+        function errorCallback(error) {
+            alert(`位置情報の取得に失敗しました: ${error.message}`);
+        }
+        
+        // ★修正: 天気表示を詳細化
+        function displayWeather(data) {
+            document.getElementById('city').textContent = data.name;
+            document.getElementById('description').textContent = data.weather[0].description;
+            document.getElementById('temp').textContent = data.main.temp;
+            document.getElementById('wind').textContent = data.wind.speed;
+        }
+        
+        function updateJudgment(data) {
+            // (この関数は変更なし)
+            const windSpeed = data.wind.speed;
+            const weatherMain = data.weather[0].main.toLowerCase();
+            judgmentDiv.classList.remove('go', 'caution', 'no-go');
+            if (windSpeed >= 5 || ['rain', 'thunderstorm', 'snow'].includes(weatherMain)) {
+                judgmentDiv.textContent = 'No Go';
+                judgmentDiv.classList.add('no-go');
+            } else if (windSpeed >= 3) {
+                judgmentDiv.textContent = 'Caution';
+                judgmentDiv.classList.add('caution');
+            } else {
+                judgmentDiv.textContent = 'Go';
+                judgmentDiv.classList.add('go');
+            }
+        }
+        
+        function calculateAndDrawPrediction() {
+            const altitude = parseFloat(document.getElementById('altitude-input').value);
+            const descentRate = parseFloat(document.getElementById('descent-rate-input').value);
+            // ... (計算ロジック自体は変更なし)
+
+            const descentTime = altitude / descentRate;
+            const driftDistance = currentWeatherData.wind.speed * descentTime;
+            const windDirectionDeg = currentWeatherData.wind.deg;
+
+            // ★修正: 自動取得した位置ではなく、ユーザー設定の発射地点を使う
+            const launchLat = launchPosition.lat;
+            const launchLon = launchPosition.lng;
+
+            const landingPoint = calculateLandingPoint(launchLat, launchLon, windDirectionDeg, driftDistance);
+
+            predictionLayer.clearLayers();
+            
+            L.circle(landingPoint, { radius: 50, color: 'red', fillColor: '#f03', fillOpacity: 0.4 })
+                .addTo(predictionLayer).bindPopup(`<b>着地予想範囲</b><br>約${Math.round(driftDistance)}m流されます`);
+            
+            L.polyline([[launchLat, launchLon], landingPoint], {color: 'blue', dashArray: '5, 10'}).addTo(predictionLayer);
+
+            map.fitBounds([ [launchLat, launchLon], landingPoint ], { padding: [50, 50] });
+        }
+        
+        function calculateLandingPoint(lat, lon, bearing, distance) {
+            // (この関数は変更なし)
+            const R = 6371e3;
+            const bearingRad = (bearing) * Math.PI / 180;
+            const latRad = lat * Math.PI / 180;
+            const lonRad = lon * Math.PI / 180;
+            const newLatRad = Math.asin(Math.sin(latRad) * Math.cos(distance / R) + Math.cos(latRad) * Math.sin(distance / R) * Math.cos(bearingRad));
+            const newLonRad = lonRad + Math.atan2(Math.sin(bearingRad) * Math.sin(distance / R) * Math.cos(latRad), Math.cos(distance / R) - Math.sin(latRad) * Math.sin(newLatRad));
+            return [newLatRad * 180 / Math.PI, newLonRad * 180 / Math.PI];
+        }
+        
+        // --- ページ読み込み時の処理 ---
+        setInterval(() => {
+            if (!countdownInterval) {
+                currentTimeDiv.textContent = new Date().toLocaleTimeString('ja-JP');
+            }
+        }, 1000);
+
+        // ログ機能
+        logLaunchBtn.addEventListener('click', () => {
+            if (!currentWeatherData) { alert('先に天候チェックを実行してください。'); return; }
+            const logTime = new Date().toLocaleTimeString('ja-JP');
+            const data = currentWeatherData;
+            const logList = document.getElementById('log-list');
+            const logEntry = document.createElement('li');
+            logEntry.style.cssText = "background: #e9ecef; padding: 8px; border-radius: 4px; margin-bottom: 5px;";
+            logEntry.textContent = `[${logTime}] ${data.name} | ${data.weather[0].description} | ${data.wind.speed} m/s`;
+            logList.prepend(logEntry);
+        });
+
+    </script>
+</body>
+</html>
